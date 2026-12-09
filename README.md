@@ -114,3 +114,7 @@ xcodebuild -scheme LRCKit -destination 'generic/platform=iOS' CODE_SIGNING_ALLOW
 - Compiler warnings are errors, so the build must be warning-free.
 - Tests use injected transports and clocks and never call the live API. Keep it that way: test new behavior with a mock `HTTPTransport`.
 - If you change public API, update the DocC docs too.
+
+## License
+
+LRCKit is available under the MIT license. See [LICENSE](LICENSE).
