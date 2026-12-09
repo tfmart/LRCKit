@@ -1,25 +1,41 @@
 # LRCKit
 
-A Swift package for the [LRCLIB API](https://lrclib.net/docs), with async/await networking, Sendable models, and typed lyrics.
+A Swift client for the [LRCLIB API](https://lrclib.net/docs): fetch, search, publish, and flag lyrics with async/await and typed, time-synced results.
 
-Requires Swift 6.4. Supports iOS 16+, macOS 13+, tvOS 16+, watchOS 9+, and visionOS 1+. Uses Foundation for networking, CryptoKit for publishing challenges, and [Yams](https://github.com/jpsim/Yams) for Lyricsfile YAML.
+## Requirements
+
+- Swift 6.4
+- iOS 16+, macOS 13+, tvOS 16+, watchOS 9+, visionOS 1+
+
+## Installation
+
+Add LRCKit with Swift Package Manager:
+
+```swift
+dependencies: [
+    .package(url: "https://github.com/tfmart/LRCKit.git", from: "1.0.0")
+]
+```
+
+Then add `"LRCKit"` to your target's dependencies.
 
 ## Usage
 
-Add this directory as a local Swift package in Xcode, then import `LRCKit`.
+### Create a client
 
 ```swift
 import LRCKit
 
-let identity = try ClientIdentity(
-    name: "My App",
-    version: "1.0",
-    contact: "https://example.com"
-)
-let client = LRCLIBClient(
-    configuration: try ClientConfiguration(identity: identity)
-)
+let identity = try ClientIdentity(name: "My App", version: "1.0", contact: "https://example.com")
+let client = LRCLIBClient(configuration: try ClientConfiguration(identity: identity))
+```
 
+Use a single client for the whole app. It queues requests and handles LRCLIB's rate limits for you.
+
+### Fetch and search
+
+```swift
+// Best match (title and artist are required)
 let record = try await client.lyrics(for: TrackQuery(
     title: "Track title",
     artist: "Artist name",
@@ -27,112 +43,74 @@ let record = try await client.lyrics(for: TrackQuery(
     duration: .seconds(233)
 ))
 
+// By ID
+let byID = try await client.lyrics(id: TrackID(3396226))
+
+// Search (up to 20 results)
 let matches = try await client.search(.keyword("track artist"))
 let filtered = try await client.search(.track(title: "Track", artist: "Artist"))
-let byID = try await client.lyrics(id: TrackID(3396226))
 ```
 
-The best-match query requires title and artist. Album and duration are optional; a supplied duration must be between 1 and 3600 seconds. Search requires either a keyword or a track title, and the two modes cannot be combined. LRCLIB currently limits search to 20 results without pagination.
-
-## Timing and lyrics
-
-Every public track duration, lyric position, end time, and offset uses Swift's built-in `Duration`. A lyric position is elapsed time from the start of the audio. `Date` is used only for HTTP wall-clock dates; `ContinuousClock` controls scheduling and challenge expiry.
+### Read lyrics
 
 ```swift
 if let lyrics = record.syncedLyrics {
     for line in lyrics.lines {
-        let position: Duration = line.timestamp
-        print(position, line.text)
+        print(line.timestamp, line.text)
     }
-
-    let currentLines = lyrics.lines(at: .milliseconds(17_120))
-    let offset: Duration = lyrics.offset
+    let current = lyrics.lines(at: .milliseconds(17_120))
 }
 
-if let file = record.lyricsFile {
+if let file = record.lyricsFile {          // word-level timing
     for line in file.lines {
-        let start: Duration = line.start
-        let end: Duration? = line.end
         for word in line.words {
             print(word.start, word.end, word.text)
         }
     }
 }
+
+let text = record.plainLyrics?.text
 ```
 
-- `PlainLyrics` preserves text, whitespace, and line breaks.
-- `SyncedLyrics` parses line-synchronized LRC, including repeated timestamps, metadata, BOM/CRLF input, and blank cues. Its lines are sorted stably. Original LRC remains available through `lrc` for lossless publishing. Inline enhanced-LRC word tags are retained as text; word synchronization is modeled through Lyricsfile.
-- `LyricsFile` supports the [1.0 draft](https://github.com/tranxuanthang/lyricsfile/blob/main/SPECIFICATION.md), including word timing, overlaps, and optional end times. Original YAML and unknown fields are preserved in `yaml`. Unknown versions, duplicate keys, custom tags, anchors/aliases, and invalid timing are rejected. YAML input is limited to 2 MB and the parsed structure to 32 levels of nesting.
-- Parsing malformed lyrics throws `LRCParseError` or `LyricsFileError`; records are not silently returned with missing lyric content. `lyricsFile` is optional to accommodate older server responses.
-- Timestamps remain unshifted. `SyncedLyrics.offset` is exposed for the player to apply; Lyricsfile offset semantics are still unresolved in the draft. No end times are inferred, and overlapping lines remain independent.
+All times are Swift `Duration` values measured from the start of the track. Timestamps aren't shifted: if you want `SyncedLyrics.offset` applied, apply it in your player.
 
-Use `.milliseconds(...)` when constructing lyric positions: LRC and Lyricsfile have millisecond precision, and constructors reject negative or sub-millisecond positions. Fractional `.seconds(Double)` values can carry floating-point rounding, so integral milliseconds are preferred.
+### Publish and flag
 
 ```swift
 let line = try SyncedLyrics.Line(timestamp: .milliseconds(1_250), text: "Example lyric")
-let synced = try SyncedLyrics(lines: [line])
+let metadata = try TrackMetadata(title: "Track", artist: "Artist", album: "Album", duration: .seconds(233))
 
-let word = try LyricWord(text: "Example", start: .milliseconds(1_250), end: .milliseconds(1_900))
-let timedLine = try LyricLine(text: "Example", start: word.start, end: word.end, words: [word])
-let file = try LyricsFile(
-    metadata: LyricsFile.Metadata(title: "Track", artist: "Artist"),
-    lines: [timedLine]
-)
-```
-
-## Publishing and flagging
-
-```swift
-let metadata = try TrackMetadata(
-    title: "Track", artist: "Artist", album: "Album", duration: .seconds(233)
-)
-let submission = try PublishRequest(track: metadata, lyrics: .synced(synced))
-try await client.publish(submission)
-
+try await client.publish(PublishRequest(track: metadata, lyrics: .synced(SyncedLyrics(lines: [line]))))
 try await client.flag(FlagRequest(trackID: record.id, reason: "Incorrect lyrics"))
 ```
 
-Submissions explicitly choose `.instrumental`, `.plain`, `.synced`, or `.lyricsFile`. Empty plain or synchronized submissions are rejected, preventing an accidental instrumental submission. Selecting Lyricsfile omits both legacy lyric fields from the request.
+Lyrics can be `.plain`, `.synced`, `.lyricsFile`, or `.instrumental`. LRCKit solves LRCLIB's proof-of-work challenge for you. Writes are never retried automatically.
 
-These methods request a fresh challenge, solve it using SHA-256 on the concurrent executor, and send the result with a single-use token. The lower-level flow is also available:
-
-```swift
-let challenge = try await client.requestChallenge()
-let token = try await challenge.solve()
-try await client.publish(submission, using: token)
-```
-
-Challenges expire after five minutes. Tokens and challenges are actors, so simultaneous callers cannot consume the same token or solve the same challenge twice. After a failed submission, request a fresh challenge. Writes are never automatically retried.
-
-## Concurrency, rate limits, and errors
-
-Reuse one `LRCLIBClient` per server. Copies share an actor-protected FIFO request queue. The queue permits only one network request at a time, including across suspension points, and waits 250 ms between requests by default. Creating independent clients creates independent queues.
-
-A `429` response updates the shared cooldown from `Retry-After` (seconds or an HTTP date). GET requests retry at most twice by default. The cooldown is retained after exhausted retries, failed writes, and cancellation. A missing or invalid retry header uses a 60-second fallback. Spacing and GET retry count can be configured.
-
-Cancellation stops pending network requests, rate-limit waits, and challenge solving. The client can be used from any actor, including `MainActor`.
+### Errors
 
 ```swift
 do {
     let record = try await client.lyrics(id: TrackID(42))
-    print(record.title)
-} catch is CancellationError {
-    // The caller cancelled the operation.
 } catch LRCLIBError.http(let status, let problem, let retryAfter) {
     print(status, problem?.message, retryAfter)
 }
 ```
 
-HTTP failures use `LRCLIBError.http`, including status, the optional typed server problem, and retry duration. Transport errors such as `URLError` remain available to callers. Local validation errors and lyric parsing errors retain their own types. Inject any `HTTPTransport` or a `URLSessionTransport(session:)` for testing or custom session configuration.
+Invalid input throws a validation error before any request is sent. Malformed lyrics throw `LRCParseError` or `LyricsFileError`. Network failures such as `URLError` are passed through unchanged.
 
-## Documentation and verification
+## Documentation
 
-DocC includes the public API reference, a [quickstart](Sources/LRCKit/LRCKit.docc/LRCKit.md), and a short [MusicKit and ShazamKit guide](Sources/LRCKit/LRCKit.docc/UsingMusicKitAndShazamKit.md). In Xcode, use **Product → Build Documentation** for the package, or run `xcodebuild -scheme LRCKit -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO docbuild`.
+You can build the full API reference with DocC (**Product → Build Documentation** in Xcode). It includes a [quickstart](Sources/LRCKit/LRCKit.docc/LRCKit.md) and a guide to [using LRCKit with MusicKit and ShazamKit](Sources/LRCKit/LRCKit.docc/UsingMusicKitAndShazamKit.md).
+
+## Contributing
+
+Issues and pull requests are welcome. Before you open a PR, make sure the tests pass:
 
 ```sh
-swift test -Xswiftc -warnings-as-errors
-xcodebuild -scheme LRCKit -destination 'generic/platform=iOS' \
-    CODE_SIGNING_ALLOWED=NO build
+swift test
+xcodebuild -scheme LRCKit -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
 ```
 
-The library and test targets treat all compiler warnings as errors through the package manifest. The tests use injected transports and clocks. They exercise wire encoding, typed decoding, timing precision, malformed lyrics, serialized requests, cancellation, cooldowns, and publishing-token behavior without making live API calls.
+- Compiler warnings are errors, so the build must be warning-free.
+- Tests use injected transports and clocks and never call the live API. Keep it that way: test new behavior with a mock `HTTPTransport`.
+- If you change public API, update the DocC docs too.
